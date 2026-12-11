@@ -201,6 +201,8 @@ export class Sound {
     SoundAccumulator.mixerVolumeChanged = loadBooleanDirectlyFromWasmMemory(getSaveStateMemoryOffset(0x22, Sound.saveStateSlot));
     SoundAccumulator.mixerEnabledChanged = loadBooleanDirectlyFromWasmMemory(getSaveStateMemoryOffset(0x23, Sound.saveStateSlot));
 
+    resetSoundBoxFilter();
+
     // Finally clear the audio buffer
     clearAudioBuffer();
   }
@@ -226,6 +228,7 @@ export function initializeSound(): void {
   Sound.frameSequenceCycleCounter = 0x0000;
   Sound.downSampleCycleCounter = 0x00;
   Sound.frameSequencer = 0x00;
+  resetSoundBoxFilter();
   Sound.audioQueueIndex = 0x0000;
 
   // intiialize our channels
@@ -311,6 +314,8 @@ function calculateSound(numberOfCycles: i32): void {
   SoundAccumulator.channel3Sample = channel3Sample;
   SoundAccumulator.channel4Sample = channel4Sample;
 
+  addToSoundBoxFilter(channel1Sample, channel2Sample, channel3Sample, channel4Sample, numberOfCycles);
+
   // Do Some downsampling magic
   let downSampleCycleCounter = Sound.downSampleCycleCounter + numberOfCycles;
   if (downSampleCycleCounter >= Sound.maxDownSampleCycles()) {
@@ -318,8 +323,14 @@ function calculateSound(numberOfCycles: i32): void {
     // Don't set to zero to catch overflowed cycles
     downSampleCycleCounter -= Sound.maxDownSampleCycles();
 
-    // Mix our samples
-    let mixedSample = mixChannelSamples(channel1Sample, channel2Sample, channel3Sample, channel4Sample);
+    // Mix the period's average, not its last instant (#70)
+    let mixedSample = mixSoundBoxFilterAtPeriodEnd(
+      channel1Sample,
+      channel2Sample,
+      channel3Sample,
+      channel4Sample,
+      downSampleCycleCounter
+    );
     let leftChannelSampleUnsignedByte = splitHighByte(mixedSample);
     let rightChannelSampleUnsignedByte = splitLowByte(mixedSample);
 
@@ -531,6 +542,186 @@ function getSampleAsUnsignedByte(sample: i32, mixerVolume: i32): i32 {
   convertedSample = i32Portable(convertedSample);
 
   return convertedSample;
+}
+
+// Anti-aliased downsampler (#70). The channels change at CPU-clock rate, and
+// taking one instantaneous mix per output period folded every harmonic above
+// 22 kHz back into the audible band as inharmonic grit (-13 dB on a square
+// tone). Each output period is now averaged as two half-windows (a 2x
+// oversampled box), and the last four half-windows are combined [1,3,3,1]/8,
+// which nulls what would fold onto the audible band (-33 dB) while costing
+// under 2 dB at 10 kHz. Channel sums are weighted by the cycles each sample
+// was held; averages are fixed point x8. The filter is causal: a constant
+// half-sample delay.
+export class SoundBoxFilter {
+  // Current period: first and second half-window sums, per channel.
+  static channel1A: i32 = 0;
+  static channel2A: i32 = 0;
+  static channel3A: i32 = 0;
+  static channel4A: i32 = 0;
+  static channel1B: i32 = 0;
+  static channel2B: i32 = 0;
+  static channel3B: i32 = 0;
+  static channel4B: i32 = 0;
+  static cyclesA: i32 = 0;
+  static cyclesB: i32 = 0;
+  // Previous period: half-window averages x8 (120 is silence).
+  static previous1A: i32 = 120;
+  static previous2A: i32 = 120;
+  static previous3A: i32 = 120;
+  static previous4A: i32 = 120;
+  static previous1B: i32 = 120;
+  static previous2B: i32 = 120;
+  static previous3B: i32 = 120;
+  static previous4B: i32 = 120;
+}
+
+function clearSoundBoxFilterWindow(): void {
+  SoundBoxFilter.channel1A = 0;
+  SoundBoxFilter.channel2A = 0;
+  SoundBoxFilter.channel3A = 0;
+  SoundBoxFilter.channel4A = 0;
+  SoundBoxFilter.channel1B = 0;
+  SoundBoxFilter.channel2B = 0;
+  SoundBoxFilter.channel3B = 0;
+  SoundBoxFilter.channel4B = 0;
+  SoundBoxFilter.cyclesA = 0;
+  SoundBoxFilter.cyclesB = 0;
+}
+
+export function resetSoundBoxFilter(): void {
+  clearSoundBoxFilterWindow();
+  SoundBoxFilter.previous1A = 120;
+  SoundBoxFilter.previous2A = 120;
+  SoundBoxFilter.previous3A = 120;
+  SoundBoxFilter.previous4A = 120;
+  SoundBoxFilter.previous1B = 120;
+  SoundBoxFilter.previous2B = 120;
+  SoundBoxFilter.previous3B = 120;
+  SoundBoxFilter.previous4B = 120;
+}
+
+// Inlined because closure compiler inlines
+export function addToSoundBoxFilter(
+  channel1Sample: i32,
+  channel2Sample: i32,
+  channel3Sample: i32,
+  channel4Sample: i32,
+  numberOfCycles: i32
+): void {
+  // Split the step exactly at the half-period mark: a step that crosses it
+  // puts only its first part in A.
+  let half = i32Portable(Sound.maxDownSampleCycles()) >> 1;
+  let intoA = half - SoundBoxFilter.cyclesA - SoundBoxFilter.cyclesB;
+  if (intoA > numberOfCycles) intoA = numberOfCycles;
+  if (intoA > 0) {
+    SoundBoxFilter.channel1A += channel1Sample * intoA;
+    SoundBoxFilter.channel2A += channel2Sample * intoA;
+    SoundBoxFilter.channel3A += channel3Sample * intoA;
+    SoundBoxFilter.channel4A += channel4Sample * intoA;
+    SoundBoxFilter.cyclesA += intoA;
+  } else {
+    intoA = 0;
+  }
+  let intoB = numberOfCycles - intoA;
+  SoundBoxFilter.channel1B += channel1Sample * intoB;
+  SoundBoxFilter.channel2B += channel2Sample * intoB;
+  SoundBoxFilter.channel3B += channel3Sample * intoB;
+  SoundBoxFilter.channel4B += channel4Sample * intoB;
+  SoundBoxFilter.cyclesB += intoB;
+}
+
+// Average x8 of a half-window; an empty half (one long step covered the
+// period) borrows the other half, and an empty period holds silence.
+function halfAverage(sum: i32, cycles: i32, otherSum: i32, otherCycles: i32): i32 {
+  if (cycles > 0) return i32Portable((sum << 3) / cycles);
+  if (otherCycles > 0) return i32Portable((otherSum << 3) / otherCycles);
+  return 120;
+}
+
+// [1,3,3,1]/8 over previous A, previous B, current A, current B.
+function combineHalves(previousA: i32, previousB: i32, currentA: i32, currentB: i32): i32 {
+  return i32Portable((previousA + 3 * previousB + 3 * currentA + currentB) >> 3);
+}
+
+// The same mapping as getSampleAsUnsignedByte, for a four-channel sum held
+// x8: 480 is silence (byte 127), 0 and 960 are the extremes (0 and 254).
+function getFixedSampleAsUnsignedByte(sampleX8: i32, mixerVolume: i32): i32 {
+  let scaled = ((sampleX8 - 480) * mixerVolume) >> 3;
+  return i32Portable(((scaled + 480) * 254) / 960);
+}
+
+// Mix the window's average, store it like mixChannelSamples does, and start
+// the next window. Returns the concatenated left/right bytes.
+// Close the period at its exact end: the last `overshoot` cycles of the step
+// just added belong to the next period, so they move there after the mix.
+// The step's samples were constant, so they can be taken back out of B.
+export function mixSoundBoxFilterAtPeriodEnd(
+  channel1Sample: i32,
+  channel2Sample: i32,
+  channel3Sample: i32,
+  channel4Sample: i32,
+  overshoot: i32
+): i32 {
+  if (overshoot > SoundBoxFilter.cyclesB) overshoot = SoundBoxFilter.cyclesB;
+  if (overshoot < 0) overshoot = 0;
+  SoundBoxFilter.channel1B -= channel1Sample * overshoot;
+  SoundBoxFilter.channel2B -= channel2Sample * overshoot;
+  SoundBoxFilter.channel3B -= channel3Sample * overshoot;
+  SoundBoxFilter.channel4B -= channel4Sample * overshoot;
+  SoundBoxFilter.cyclesB -= overshoot;
+  let mixed = mixSoundBoxFilter();
+  if (overshoot > 0) addToSoundBoxFilter(channel1Sample, channel2Sample, channel3Sample, channel4Sample, overshoot);
+  return mixed;
+}
+
+function mixSoundBoxFilter(): i32 {
+  let cyclesA = SoundBoxFilter.cyclesA;
+  let cyclesB = SoundBoxFilter.cyclesB;
+  let current1A = halfAverage(SoundBoxFilter.channel1A, cyclesA, SoundBoxFilter.channel1B, cyclesB);
+  let current2A = halfAverage(SoundBoxFilter.channel2A, cyclesA, SoundBoxFilter.channel2B, cyclesB);
+  let current3A = halfAverage(SoundBoxFilter.channel3A, cyclesA, SoundBoxFilter.channel3B, cyclesB);
+  let current4A = halfAverage(SoundBoxFilter.channel4A, cyclesA, SoundBoxFilter.channel4B, cyclesB);
+  let current1B = halfAverage(SoundBoxFilter.channel1B, cyclesB, SoundBoxFilter.channel1A, cyclesA);
+  let current2B = halfAverage(SoundBoxFilter.channel2B, cyclesB, SoundBoxFilter.channel2A, cyclesA);
+  let current3B = halfAverage(SoundBoxFilter.channel3B, cyclesB, SoundBoxFilter.channel3A, cyclesA);
+  let current4B = halfAverage(SoundBoxFilter.channel4B, cyclesB, SoundBoxFilter.channel4A, cyclesA);
+
+  let channel1 = combineHalves(SoundBoxFilter.previous1A, SoundBoxFilter.previous1B, current1A, current1B);
+  let channel2 = combineHalves(SoundBoxFilter.previous2A, SoundBoxFilter.previous2B, current2A, current2B);
+  let channel3 = combineHalves(SoundBoxFilter.previous3A, SoundBoxFilter.previous3B, current3A, current3B);
+  let channel4 = combineHalves(SoundBoxFilter.previous4A, SoundBoxFilter.previous4B, current4A, current4B);
+
+  SoundBoxFilter.previous1A = current1A;
+  SoundBoxFilter.previous2A = current2A;
+  SoundBoxFilter.previous3A = current3A;
+  SoundBoxFilter.previous4A = current4A;
+  SoundBoxFilter.previous1B = current1B;
+  SoundBoxFilter.previous2B = current2B;
+  SoundBoxFilter.previous3B = current3B;
+  SoundBoxFilter.previous4B = current4B;
+  clearSoundBoxFilterWindow();
+
+  SoundAccumulator.mixerVolumeChanged = false;
+  SoundAccumulator.mixerEnabledChanged = false;
+  SoundAccumulator.needToRemixSamples = false;
+
+  let left: i32 = 0;
+  let right: i32 = 0;
+  left += Sound.NR51IsChannel1EnabledOnLeftOutput ? channel1 : 120;
+  left += Sound.NR51IsChannel2EnabledOnLeftOutput ? channel2 : 120;
+  left += Sound.NR51IsChannel3EnabledOnLeftOutput ? channel3 : 120;
+  left += Sound.NR51IsChannel4EnabledOnLeftOutput ? channel4 : 120;
+  right += Sound.NR51IsChannel1EnabledOnRightOutput ? channel1 : 120;
+  right += Sound.NR51IsChannel2EnabledOnRightOutput ? channel2 : 120;
+  right += Sound.NR51IsChannel3EnabledOnRightOutput ? channel3 : 120;
+  right += Sound.NR51IsChannel4EnabledOnRightOutput ? channel4 : 120;
+
+  let leftByte = getFixedSampleAsUnsignedByte(left, Sound.NR50LeftMixerVolume + 1);
+  let rightByte = getFixedSampleAsUnsignedByte(right, Sound.NR50RightMixerVolume + 1);
+  SoundAccumulator.leftChannelSampleUnsignedByte = leftByte;
+  SoundAccumulator.rightChannelSampleUnsignedByte = rightByte;
+  return concatenateBytes(leftByte, rightByte);
 }
 
 // Function to set our left and right channels at the correct queue index
