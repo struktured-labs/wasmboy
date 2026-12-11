@@ -1,4 +1,4 @@
-import { Sound, mixChannelSamples, setLeftAndRightOutputForAudioQueue } from './sound';
+import { Sound, setLeftAndRightOutputForAudioQueue, addToSoundBoxFilter, mixSoundBoxFilterAtPeriodEnd } from './sound';
 import { Channel1 } from './channel1';
 import { Channel2 } from './channel2';
 import { Channel3 } from './channel3';
@@ -69,6 +69,14 @@ export function accumulateSound(numberOfCycles: i32): void {
     SoundAccumulator.needToRemixSamples = true;
   }
 
+  addToSoundBoxFilter(
+    SoundAccumulator.channel1Sample,
+    SoundAccumulator.channel2Sample,
+    SoundAccumulator.channel3Sample,
+    SoundAccumulator.channel4Sample,
+    numberOfCycles
+  );
+
   // Do Some downsampling magic
   let downSampleCycleCounter = Sound.downSampleCycleCounter;
   downSampleCycleCounter += numberOfCycles;
@@ -78,16 +86,15 @@ export function accumulateSound(numberOfCycles: i32): void {
     // Don't set to zero to catch overflowed cycles
     downSampleCycleCounter -= maxDownSampleCycles;
 
-    if (SoundAccumulator.needToRemixSamples || SoundAccumulator.mixerVolumeChanged || SoundAccumulator.mixerEnabledChanged) {
-      mixChannelSamples(
-        SoundAccumulator.channel1Sample,
-        SoundAccumulator.channel2Sample,
-        SoundAccumulator.channel3Sample,
-        SoundAccumulator.channel4Sample
-      );
-    } else {
-      Sound.downSampleCycleCounter = downSampleCycleCounter;
-    }
+    // Mix the period's average every time: a held sample still has to be
+    // weighed against the part of the period before it changed (#70).
+    mixSoundBoxFilterAtPeriodEnd(
+      SoundAccumulator.channel1Sample,
+      SoundAccumulator.channel2Sample,
+      SoundAccumulator.channel3Sample,
+      SoundAccumulator.channel4Sample,
+      downSampleCycleCounter
+    );
 
     // Finally Simply place the accumulated sample in memory
     // Set our volumes in memory
