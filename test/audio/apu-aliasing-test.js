@@ -27,14 +27,36 @@ const buildToneRom = (period = 0x7d4) => {
   // Entry: nop; jp $0150
   rom.set([0x00, 0xc3, 0x50, 0x01], 0x100);
   const code = [
-    0x3e, 0x80, 0xe0, 0x26, // NR52: sound on
-    0x3e, 0x77, 0xe0, 0x24, // NR50: full master volume
-    0x3e, 0x22, 0xe0, 0x25, // NR51: channel 2 to both sides only
-    0x3e, 0x80, 0xe0, 0x16, // NR21: 50% duty
-    0x3e, 0xf0, 0xe0, 0x17, // NR22: volume 15, no envelope
-    0x3e, period & 0xff, 0xe0, 0x18, // NR23: period low
-    0x3e, 0x80 | (period >> 8), 0xe0, 0x19, // NR24: trigger, period high
-    0x18, 0xfe // jr -2: hold the tone
+    0x3e,
+    0x80,
+    0xe0,
+    0x26, // NR52: sound on
+    0x3e,
+    0x77,
+    0xe0,
+    0x24, // NR50: full master volume
+    0x3e,
+    0x22,
+    0xe0,
+    0x25, // NR51: channel 2 to both sides only
+    0x3e,
+    0x80,
+    0xe0,
+    0x16, // NR21: 50% duty
+    0x3e,
+    0xf0,
+    0xe0,
+    0x17, // NR22: volume 15, no envelope
+    0x3e,
+    period & 0xff,
+    0xe0,
+    0x18, // NR23: period low
+    0x3e,
+    0x80 | (period >> 8),
+    0xe0,
+    0x19, // NR24: trigger, period high
+    0x18,
+    0xfe // jr -2: hold the tone
   ];
   rom.set(code, 0x150);
   return rom;
@@ -154,7 +176,12 @@ describe('APU downsampling aliasing (#70)', function() {
   // is lost before any downsampler runs: it still aliases (~-16 dB) and only
   // gets the treble check. Fixing it would mean integrating inside the
   // channels themselves.
-  [[false, false], [true, false], [false, true], [true, true]].forEach(([accumulate, batch]) => {
+  [
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true]
+  ].forEach(([accumulate, batch]) => {
     const path = (accumulate ? 'accumulated' : 'direct') + (batch ? ', batched' : '');
 
     (batch ? it.skip : it)(`keeps fold-back at least 28 dB under a square tone (${path} path)`, async () => {

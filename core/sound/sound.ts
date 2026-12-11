@@ -324,13 +324,7 @@ function calculateSound(numberOfCycles: i32): void {
     downSampleCycleCounter -= Sound.maxDownSampleCycles();
 
     // Mix the period's average, not its last instant (#70)
-    let mixedSample = mixSoundBoxFilterAtPeriodEnd(
-      channel1Sample,
-      channel2Sample,
-      channel3Sample,
-      channel4Sample,
-      downSampleCycleCounter
-    );
+    let mixedSample = mixSoundBoxFilterAtPeriodEnd(channel1Sample, channel2Sample, channel3Sample, channel4Sample, downSampleCycleCounter);
     let leftChannelSampleUnsignedByte = splitHighByte(mixedSample);
     let rightChannelSampleUnsignedByte = splitLowByte(mixedSample);
 
